@@ -65,18 +65,73 @@ export function ensureUploadsDir(): void {
 }
 
 /** Allowed upload subfolders under UPLOADS_DIR (website-relative /uploads/…). */
-export const UPLOAD_SUBFOLDERS = ['Blog'] as const;
+export const UPLOAD_SUBFOLDERS = [
+  'Blog',
+  'Banner',
+  'About',
+  'Home',
+  'Pages',
+  'Alumni',
+  'Gallery',
+  'VirtualTour',
+  'SchoolNews',
+  'SchoolMagazine',
+  'SchoolInfo',
+  'Content',
+] as const;
 export type UploadSubfolder = (typeof UPLOAD_SUBFOLDERS)[number];
+
+const LEGACY_FOLDER_ALIASES: Record<string, UploadSubfolder> = {
+  'images/Blog': 'Blog',
+};
 
 export function normalizeUploadSubfolder(folder?: string | null): UploadSubfolder | '' {
   let raw = (folder || '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
   if (!raw) return '';
-  // Legacy clients still send images/Blog — store under uploads/Blog only.
-  if (raw === 'images/Blog') raw = 'Blog';
+  if (LEGACY_FOLDER_ALIASES[raw]) raw = LEGACY_FOLDER_ALIASES[raw];
   if ((UPLOAD_SUBFOLDERS as readonly string[]).includes(raw)) {
     return raw as UploadSubfolder;
   }
   throw new Error(`Unsupported upload folder "${raw}". Use: ${UPLOAD_SUBFOLDERS.join(', ')}`);
+}
+
+/**
+ * Walk any JSON-like value and rewrite `data:image/...` strings to `/uploads/<folder>/…` files.
+ * Returns `{ value, changed }` so callers can persist updates back to MSSQL.
+ */
+export function materializeDataUrlsDeep<T>(
+  value: T,
+  folder: UploadSubfolder
+): { value: T; changed: boolean } {
+  let changed = false;
+
+  const walk = (node: unknown): unknown => {
+    if (typeof node === 'string') {
+      const raw = node.trim();
+      if (!raw.startsWith('data:image/')) return node;
+      try {
+        const saved = saveDataUrlImage(raw, folder);
+        changed = true;
+        return saved.url;
+      } catch (err) {
+        console.error(`Failed to materialize image into uploads/${folder}:`, err);
+        return node;
+      }
+    }
+    if (Array.isArray(node)) {
+      return node.map((item) => walk(item));
+    }
+    if (node && typeof node === 'object') {
+      const out: Record<string, unknown> = {};
+      for (const [key, child] of Object.entries(node as Record<string, unknown>)) {
+        out[key] = walk(child);
+      }
+      return out;
+    }
+    return node;
+  };
+
+  return { value: walk(value) as T, changed };
 }
 
 export function ensureUploadSubfolder(folder?: string | null): string {

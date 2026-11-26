@@ -83,7 +83,22 @@ const cmsApiKey =
 
 const uploadsDir = resolveUploadsDir();
 ensureUploadsDir();
-ensureUploadSubfolder('Blog');
+for (const folder of [
+  'Blog',
+  'Banner',
+  'About',
+  'Home',
+  'Pages',
+  'Alumni',
+  'Gallery',
+  'VirtualTour',
+  'SchoolNews',
+  'SchoolMagazine',
+  'SchoolInfo',
+  'Content',
+] as const) {
+  ensureUploadSubfolder(folder);
+}
 console.log(`Uploads directory: ${uploadsDir} (${listUploadedFiles().length} files)`);
 
 /** Public URL prefix for uploaded files ('' = site root, '/neu' = legacy). */

@@ -1,33 +1,93 @@
 import sql from 'mssql';
 import { getPool } from './db.js';
-import { ensureUploadSubfolder, saveDataUrlImage } from './uploads.js';
+import {
+  ensureUploadSubfolder,
+  materializeDataUrlsDeep,
+  type UploadSubfolder,
+} from './uploads.js';
 
-const BLOG_IMAGE_FOLDER = 'Blog';
-
-type BlogImageFields = { coverImage?: string; authorAvatar?: string };
-
-/** Move inline base64 images out of MSSQL onto disk under /uploads/Blog. */
-function materializeBlogImageField(value: string): string {
-  let raw = (value || '').trim();
-  // Legacy path from earlier images/Blog layout
-  if (raw.startsWith('/uploads/images/Blog/')) {
-    raw = raw.replace('/uploads/images/Blog/', '/uploads/Blog/');
-  }
-  if (!raw.startsWith('data:image/')) return raw;
-  try {
-    return saveDataUrlImage(raw, BLOG_IMAGE_FOLDER).url;
-  } catch (err) {
-    console.error('Failed to materialize blog image to disk:', err);
-    return raw;
-  }
+function rewriteLegacyBlogPaths(value: string): string {
+  return value.startsWith('/uploads/images/Blog/')
+    ? value.replace('/uploads/images/Blog/', '/uploads/Blog/')
+    : value;
 }
 
-function materializeBlogPostImages<T extends BlogImageFields>(item: T): T {
-  return {
-    ...item,
-    coverImage: materializeBlogImageField(item.coverImage || ''),
-    authorAvatar: materializeBlogImageField(item.authorAvatar || ''),
-  };
+function materializeForFolder<T>(value: T, folder: UploadSubfolder): { value: T; changed: boolean } {
+  const prepared =
+    typeof value === 'string'
+      ? (rewriteLegacyBlogPaths(value) as T)
+      : value && typeof value === 'object'
+        ? (JSON.parse(
+            JSON.stringify(value, (_k, v) =>
+              typeof v === 'string' ? rewriteLegacyBlogPaths(v) : v
+            )
+          ) as T)
+        : value;
+  return materializeDataUrlsDeep(prepared, folder);
+}
+
+const SINGLETON_ID = 'default';
+
+const SINGLETON_TABLES = {
+  WebsiteAbout: 'About',
+  WebsiteHomeSections: 'Home',
+  WebsiteSchoolInfo: 'SchoolInfo',
+  WebsiteGallery: 'Gallery',
+  WebsiteVirtualTour: 'VirtualTour',
+  WebsiteSchoolNews: 'SchoolNews',
+  WebsiteSchoolMagazine: 'SchoolMagazine',
+} as const;
+
+type ImageSingletonTable = keyof typeof SINGLETON_TABLES;
+
+async function fetchAndMaterializeSingleton(
+  table: ImageSingletonTable
+): Promise<Record<string, unknown> | null> {
+  const folder = SINGLETON_TABLES[table];
+  ensureUploadSubfolder(folder);
+  const pool = await getPool();
+  const result = await pool
+    .request()
+    .input('Id', sql.NVarChar(32), SINGLETON_ID)
+    .query(`SELECT PayloadJson FROM dbo.${table} WHERE Id = @Id`);
+  const row = result.recordset[0] as { PayloadJson?: string } | undefined;
+  if (!row?.PayloadJson) return null;
+  const parsed = parseJson<Record<string, unknown> | null>(row.PayloadJson, null);
+  if (!parsed) return null;
+  const { value, changed } = materializeForFolder(parsed, folder);
+  if (changed || JSON.stringify(parsed) !== JSON.stringify(value)) {
+    await pool
+      .request()
+      .input('Id', sql.NVarChar(32), SINGLETON_ID)
+      .input('PayloadJson', sql.NVarChar(sql.MAX), JSON.stringify(value))
+      .query(`
+        UPDATE dbo.${table}
+        SET PayloadJson = @PayloadJson, UpdatedAt = SYSUTCDATETIME()
+        WHERE Id = @Id
+      `);
+  }
+  return value;
+}
+
+async function replaceAndMaterializeSingleton(
+  table: ImageSingletonTable,
+  payload: Record<string, unknown>
+): Promise<Record<string, unknown>> {
+  const folder = SINGLETON_TABLES[table];
+  ensureUploadSubfolder(folder);
+  const { value } = materializeForFolder(payload, folder);
+  const pool = await getPool();
+  await pool
+    .request()
+    .input('Id', sql.NVarChar(32), SINGLETON_ID)
+    .input('PayloadJson', sql.NVarChar(sql.MAX), JSON.stringify(value))
+    .query(`
+      MERGE dbo.${table} AS t
+      USING (SELECT @Id AS Id) AS s ON t.Id = s.Id
+      WHEN MATCHED THEN UPDATE SET PayloadJson = @PayloadJson, UpdatedAt = SYSUTCDATETIME()
+      WHEN NOT MATCHED THEN INSERT (Id, PayloadJson, UpdatedAt) VALUES (@Id, @PayloadJson, SYSUTCDATETIME());
+    `);
+  return value;
 }
 
 /** Run schema bootstrap once per process — parallel /api/cms loads were exhausting the pool. */
@@ -472,29 +532,51 @@ export type HeroSlidePayload = {
 
 export async function fetchHeroSlides(): Promise<HeroSlidePayload[]> {
   await ensureCmsSchema();
+  ensureUploadSubfolder('Banner');
   const pool = await getPool();
   const result = await pool.request().query(`
     SELECT * FROM dbo.WebsiteHeroSlides ORDER BY SortOrder ASC
   `);
-  return result.recordset.map((row: Record<string, unknown>) => ({
-    id: String(row.Id),
-    title: String(row.Title),
-    subtitle: String(row.Subtitle),
-    desc: String(row.Description),
-    image: String(row.ImageUrl),
-    badge: String(row.Badge),
-    motion: String(row.Motion),
-    primaryAction: parseJson(String(row.PrimaryActionJson), { label: '', route: 'home' }),
-    secondaryAction: parseJson(String(row.SecondaryActionJson), { label: '', route: 'contact' }),
-  }));
+  const slides = result.recordset.map((row: Record<string, unknown>) => {
+    const imageRaw = String(row.ImageUrl ?? '');
+    const { value: image, changed } = materializeForFolder(imageRaw, 'Banner');
+    return {
+      id: String(row.Id),
+      title: String(row.Title),
+      subtitle: String(row.Subtitle),
+      desc: String(row.Description),
+      image,
+      badge: String(row.Badge),
+      motion: String(row.Motion),
+      primaryAction: parseJson(String(row.PrimaryActionJson), { label: '', route: 'home' }),
+      secondaryAction: parseJson(String(row.SecondaryActionJson), { label: '', route: 'contact' }),
+      _imageChanged: changed || image !== imageRaw,
+    };
+  });
+  for (const slide of slides) {
+    if (!slide._imageChanged) continue;
+    const req = pool.request();
+    req.input('Id', sql.NVarChar(64), slide.id);
+    req.input('ImageUrl', sql.NVarChar(sql.MAX), slide.image);
+    await req.query(`
+      UPDATE dbo.WebsiteHeroSlides
+      SET ImageUrl = @ImageUrl, UpdatedAt = SYSUTCDATETIME()
+      WHERE Id = @Id
+    `);
+  }
+  return slides.map(({ _imageChanged: _, ...slide }) => slide);
 }
 
 export async function replaceHeroSlides(items: HeroSlidePayload[]): Promise<HeroSlidePayload[]> {
   await ensureCmsSchema();
+  ensureUploadSubfolder('Banner');
   await withTransaction(async (tx) => {
     await new sql.Request(tx).query('DELETE FROM dbo.WebsiteHeroSlides');
     for (let i = 0; i < items.length; i += 1) {
-      const item = items[i];
+      const item = {
+        ...items[i],
+        image: materializeForFolder(items[i].image || '', 'Banner').value,
+      };
       const req = new sql.Request(tx);
       req.input('Id', sql.NVarChar(64), item.id);
       req.input('Title', sql.NVarChar(500), item.title);
@@ -586,37 +668,41 @@ export type BlogPostPayload = {
 
 export async function fetchBlogPosts(): Promise<BlogPostPayload[]> {
   await ensureCmsSchema();
-  ensureUploadSubfolder(BLOG_IMAGE_FOLDER);
+  ensureUploadSubfolder('Blog');
   const pool = await getPool();
   const result = await pool.request().query(`
     SELECT * FROM dbo.WebsiteBlogPosts ORDER BY SortOrder ASC
   `);
-  const posts = result.recordset.map((row: Record<string, unknown>, index: number) =>
-    materializeBlogPostImages({
+  const posts = result.recordset.map((row: Record<string, unknown>, index: number) => {
+    const coverRaw = String(row.CoverImage ?? '');
+    const avatarRaw = String(row.AuthorAvatar ?? '');
+    const cover = materializeForFolder(coverRaw, 'Blog');
+    const avatar = materializeForFolder(avatarRaw, 'Blog');
+    return {
       id: String(row.Id),
       title: String(row.Title),
       slug: String(row.Slug),
       category: String(row.Category),
       author: String(row.Author),
       authorRole: String(row.AuthorRole),
-      authorAvatar: String(row.AuthorAvatar ?? ''),
+      authorAvatar: avatar.value,
       date: String(row.PostDate),
       readTime: String(row.ReadTime),
-      coverImage: String(row.CoverImage ?? ''),
+      coverImage: cover.value,
       summary: String(row.Summary),
       content: parseJson<string[]>(String(row.ContentJson), []),
       tags: parseJson<string[]>(String(row.TagsJson), []),
       sortOrder: Number.isFinite(Number(row.SortOrder)) ? Number(row.SortOrder) : index,
-    })
-  );
+      _changed:
+        cover.changed ||
+        avatar.changed ||
+        cover.value !== coverRaw ||
+        avatar.value !== avatarRaw,
+    };
+  });
 
-  // Persist migrated file paths back to MSSQL so base64 is not kept in the DB.
-  for (let i = 0; i < posts.length; i += 1) {
-    const row = result.recordset[i] as Record<string, unknown>;
-    const post = posts[i];
-    const coverChanged = String(row.CoverImage ?? '') !== post.coverImage;
-    const avatarChanged = String(row.AuthorAvatar ?? '') !== post.authorAvatar;
-    if (!coverChanged && !avatarChanged) continue;
+  for (const post of posts) {
+    if (!post._changed) continue;
     const req = pool.request();
     req.input('Id', sql.NVarChar(64), post.id);
     req.input('CoverImage', sql.NVarChar(sql.MAX), post.coverImage);
@@ -630,13 +716,17 @@ export async function fetchBlogPosts(): Promise<BlogPostPayload[]> {
     `);
   }
 
-  return posts;
+  return posts.map(({ _changed: _, ...post }) => post);
 }
 
 export async function replaceBlogPosts(items: BlogPostPayload[]): Promise<BlogPostPayload[]> {
   await ensureCmsSchema();
-  ensureUploadSubfolder(BLOG_IMAGE_FOLDER);
-  const materialized = items.map((item) => materializeBlogPostImages(item));
+  ensureUploadSubfolder('Blog');
+  const materialized = items.map((item) => ({
+    ...item,
+    coverImage: materializeForFolder(item.coverImage || '', 'Blog').value,
+    authorAvatar: materializeForFolder(item.authorAvatar || '', 'Blog').value,
+  }));
   await withTransaction(async (tx) => {
     await new sql.Request(tx).query('DELETE FROM dbo.WebsiteBlogPosts');
     for (let i = 0; i < materialized.length; i += 1) {
@@ -694,34 +784,14 @@ export async function replaceBlogPosts(items: BlogPostPayload[]): Promise<BlogPo
 
 /* ---------- Singletons + pages ---------- */
 
-const SINGLETON_ID = 'default';
-
 export async function fetchSchoolInfo(): Promise<Record<string, unknown> | null> {
   await ensureCmsSchema();
-  const pool = await getPool();
-  const result = await pool
-    .request()
-    .input('Id', sql.NVarChar(32), SINGLETON_ID)
-    .query(`SELECT PayloadJson FROM dbo.WebsiteSchoolInfo WHERE Id = @Id`);
-  const row = result.recordset[0] as { PayloadJson?: string } | undefined;
-  if (!row?.PayloadJson) return null;
-  return parseJson(row.PayloadJson, null);
+  return fetchAndMaterializeSingleton('WebsiteSchoolInfo');
 }
 
 export async function replaceSchoolInfo(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
   await ensureCmsSchema();
-  const pool = await getPool();
-  await pool
-    .request()
-    .input('Id', sql.NVarChar(32), SINGLETON_ID)
-    .input('PayloadJson', sql.NVarChar(sql.MAX), JSON.stringify(payload))
-    .query(`
-      MERGE dbo.WebsiteSchoolInfo AS t
-      USING (SELECT @Id AS Id) AS s ON t.Id = s.Id
-      WHEN MATCHED THEN UPDATE SET PayloadJson = @PayloadJson, UpdatedAt = SYSUTCDATETIME()
-      WHEN NOT MATCHED THEN INSERT (Id, PayloadJson, UpdatedAt) VALUES (@Id, @PayloadJson, SYSUTCDATETIME());
-    `);
-  return (await fetchSchoolInfo()) ?? payload;
+  return replaceAndMaterializeSingleton('WebsiteSchoolInfo', payload);
 }
 
 export async function fetchAdmissions(): Promise<Record<string, unknown> | null> {
@@ -782,88 +852,34 @@ export async function replaceContact(payload: Record<string, unknown>): Promise<
 
 export async function fetchAbout(): Promise<Record<string, unknown> | null> {
   await ensureCmsSchema();
-  const pool = await getPool();
-  const result = await pool
-    .request()
-    .input('Id', sql.NVarChar(32), SINGLETON_ID)
-    .query(`SELECT PayloadJson FROM dbo.WebsiteAbout WHERE Id = @Id`);
-  const row = result.recordset[0] as { PayloadJson?: string } | undefined;
-  if (!row?.PayloadJson) return null;
-  return parseJson(row.PayloadJson, null);
+  return fetchAndMaterializeSingleton('WebsiteAbout');
 }
 
 export async function replaceAbout(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
   await ensureCmsSchema();
-  const pool = await getPool();
-  await pool
-    .request()
-    .input('Id', sql.NVarChar(32), SINGLETON_ID)
-    .input('PayloadJson', sql.NVarChar(sql.MAX), JSON.stringify(payload))
-    .query(`
-      MERGE dbo.WebsiteAbout AS t
-      USING (SELECT @Id AS Id) AS s ON t.Id = s.Id
-      WHEN MATCHED THEN UPDATE SET PayloadJson = @PayloadJson, UpdatedAt = SYSUTCDATETIME()
-      WHEN NOT MATCHED THEN INSERT (Id, PayloadJson, UpdatedAt) VALUES (@Id, @PayloadJson, SYSUTCDATETIME());
-    `);
-  return (await fetchAbout()) ?? payload;
+  return replaceAndMaterializeSingleton('WebsiteAbout', payload);
 }
 
 export async function fetchGallery(): Promise<Record<string, unknown> | null> {
   await ensureCmsSchema();
-  const pool = await getPool();
-  const result = await pool
-    .request()
-    .input('Id', sql.NVarChar(32), SINGLETON_ID)
-    .query(`SELECT PayloadJson FROM dbo.WebsiteGallery WHERE Id = @Id`);
-  const row = result.recordset[0] as { PayloadJson?: string } | undefined;
-  if (!row?.PayloadJson) return null;
-  return parseJson(row.PayloadJson, null);
+  return fetchAndMaterializeSingleton('WebsiteGallery');
 }
 
 export async function replaceGallery(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
   await ensureCmsSchema();
-  const pool = await getPool();
-  await pool
-    .request()
-    .input('Id', sql.NVarChar(32), SINGLETON_ID)
-    .input('PayloadJson', sql.NVarChar(sql.MAX), JSON.stringify(payload))
-    .query(`
-      MERGE dbo.WebsiteGallery AS t
-      USING (SELECT @Id AS Id) AS s ON t.Id = s.Id
-      WHEN MATCHED THEN UPDATE SET PayloadJson = @PayloadJson, UpdatedAt = SYSUTCDATETIME()
-      WHEN NOT MATCHED THEN INSERT (Id, PayloadJson, UpdatedAt) VALUES (@Id, @PayloadJson, SYSUTCDATETIME());
-    `);
-  return (await fetchGallery()) ?? payload;
+  return replaceAndMaterializeSingleton('WebsiteGallery', payload);
 }
 
 export async function fetchVirtualTour(): Promise<Record<string, unknown> | null> {
   await ensureCmsSchema();
-  const pool = await getPool();
-  const result = await pool
-    .request()
-    .input('Id', sql.NVarChar(32), SINGLETON_ID)
-    .query(`SELECT PayloadJson FROM dbo.WebsiteVirtualTour WHERE Id = @Id`);
-  const row = result.recordset[0] as { PayloadJson?: string } | undefined;
-  if (!row?.PayloadJson) return null;
-  return parseJson(row.PayloadJson, null);
+  return fetchAndMaterializeSingleton('WebsiteVirtualTour');
 }
 
 export async function replaceVirtualTour(
   payload: Record<string, unknown>
 ): Promise<Record<string, unknown>> {
   await ensureCmsSchema();
-  const pool = await getPool();
-  await pool
-    .request()
-    .input('Id', sql.NVarChar(32), SINGLETON_ID)
-    .input('PayloadJson', sql.NVarChar(sql.MAX), JSON.stringify(payload))
-    .query(`
-      MERGE dbo.WebsiteVirtualTour AS t
-      USING (SELECT @Id AS Id) AS s ON t.Id = s.Id
-      WHEN MATCHED THEN UPDATE SET PayloadJson = @PayloadJson, UpdatedAt = SYSUTCDATETIME()
-      WHEN NOT MATCHED THEN INSERT (Id, PayloadJson, UpdatedAt) VALUES (@Id, @PayloadJson, SYSUTCDATETIME());
-    `);
-  return (await fetchVirtualTour()) ?? payload;
+  return replaceAndMaterializeSingleton('WebsiteVirtualTour', payload);
 }
 
 export async function fetchHolidays(): Promise<Record<string, unknown> | null> {
@@ -928,62 +944,26 @@ export async function replaceSchoolInformation(
 
 export async function fetchSchoolMagazine(): Promise<Record<string, unknown> | null> {
   await ensureCmsSchema();
-  const pool = await getPool();
-  const result = await pool
-    .request()
-    .input('Id', sql.NVarChar(32), SINGLETON_ID)
-    .query(`SELECT PayloadJson FROM dbo.WebsiteSchoolMagazine WHERE Id = @Id`);
-  const row = result.recordset[0] as { PayloadJson?: string } | undefined;
-  if (!row?.PayloadJson) return null;
-  return parseJson(row.PayloadJson, null);
+  return fetchAndMaterializeSingleton('WebsiteSchoolMagazine');
 }
 
 export async function replaceSchoolMagazine(
   payload: Record<string, unknown>
 ): Promise<Record<string, unknown>> {
   await ensureCmsSchema();
-  const pool = await getPool();
-  await pool
-    .request()
-    .input('Id', sql.NVarChar(32), SINGLETON_ID)
-    .input('PayloadJson', sql.NVarChar(sql.MAX), JSON.stringify(payload))
-    .query(`
-      MERGE dbo.WebsiteSchoolMagazine AS t
-      USING (SELECT @Id AS Id) AS s ON t.Id = s.Id
-      WHEN MATCHED THEN UPDATE SET PayloadJson = @PayloadJson, UpdatedAt = SYSUTCDATETIME()
-      WHEN NOT MATCHED THEN INSERT (Id, PayloadJson, UpdatedAt) VALUES (@Id, @PayloadJson, SYSUTCDATETIME());
-    `);
-  return (await fetchSchoolMagazine()) ?? payload;
+  return replaceAndMaterializeSingleton('WebsiteSchoolMagazine', payload);
 }
 
 export async function fetchSchoolNews(): Promise<Record<string, unknown> | null> {
   await ensureCmsSchema();
-  const pool = await getPool();
-  const result = await pool
-    .request()
-    .input('Id', sql.NVarChar(32), SINGLETON_ID)
-    .query(`SELECT PayloadJson FROM dbo.WebsiteSchoolNews WHERE Id = @Id`);
-  const row = result.recordset[0] as { PayloadJson?: string } | undefined;
-  if (!row?.PayloadJson) return null;
-  return parseJson(row.PayloadJson, null);
+  return fetchAndMaterializeSingleton('WebsiteSchoolNews');
 }
 
 export async function replaceSchoolNews(
   payload: Record<string, unknown>
 ): Promise<Record<string, unknown>> {
   await ensureCmsSchema();
-  const pool = await getPool();
-  await pool
-    .request()
-    .input('Id', sql.NVarChar(32), SINGLETON_ID)
-    .input('PayloadJson', sql.NVarChar(sql.MAX), JSON.stringify(payload))
-    .query(`
-      MERGE dbo.WebsiteSchoolNews AS t
-      USING (SELECT @Id AS Id) AS s ON t.Id = s.Id
-      WHEN MATCHED THEN UPDATE SET PayloadJson = @PayloadJson, UpdatedAt = SYSUTCDATETIME()
-      WHEN NOT MATCHED THEN INSERT (Id, PayloadJson, UpdatedAt) VALUES (@Id, @PayloadJson, SYSUTCDATETIME());
-    `);
-  return (await fetchSchoolNews()) ?? payload;
+  return replaceAndMaterializeSingleton('WebsiteSchoolNews', payload);
 }
 
 export async function fetchHolidayHomework(): Promise<Record<string, unknown> | null> {
@@ -1027,26 +1007,48 @@ export type PagePayload = {
 
 export async function fetchPages(): Promise<PagePayload[]> {
   await ensureCmsSchema();
+  ensureUploadSubfolder('Pages');
   const pool = await getPool();
   const result = await pool.request().query(`
     SELECT * FROM dbo.WebsitePages ORDER BY SortOrder ASC
   `);
-  return result.recordset.map((row: Record<string, unknown>) => ({
-    id: String(row.Id),
-    slug: String(row.Slug),
-    title: String(row.Title),
-    isSystem: Boolean(row.IsSystem),
-    systemKey: row.SystemKey ? String(row.SystemKey) : undefined,
-    sections: parseJson<unknown[]>(String(row.SectionsJson), []),
-  }));
+  const pages = result.recordset.map((row: Record<string, unknown>) => {
+    const sectionsRaw = parseJson<unknown[]>(String(row.SectionsJson), []);
+    const { value: sections, changed } = materializeForFolder(sectionsRaw, 'Pages');
+    return {
+      id: String(row.Id),
+      slug: String(row.Slug),
+      title: String(row.Title),
+      isSystem: Boolean(row.IsSystem),
+      systemKey: row.SystemKey ? String(row.SystemKey) : undefined,
+      sections,
+      _changed: changed || JSON.stringify(sectionsRaw) !== JSON.stringify(sections),
+    };
+  });
+  for (const page of pages) {
+    if (!page._changed) continue;
+    const req = pool.request();
+    req.input('Id', sql.NVarChar(64), page.id);
+    req.input('SectionsJson', sql.NVarChar(sql.MAX), JSON.stringify(page.sections ?? []));
+    await req.query(`
+      UPDATE dbo.WebsitePages
+      SET SectionsJson = @SectionsJson, UpdatedAt = SYSUTCDATETIME()
+      WHERE Id = @Id
+    `);
+  }
+  return pages.map(({ _changed: _, ...page }) => page);
 }
 
 export async function replacePages(items: PagePayload[]): Promise<PagePayload[]> {
   await ensureCmsSchema();
+  ensureUploadSubfolder('Pages');
   await withTransaction(async (tx) => {
     await new sql.Request(tx).query('DELETE FROM dbo.WebsitePages');
     for (let i = 0; i < items.length; i += 1) {
-      const item = items[i];
+      const item = {
+        ...items[i],
+        sections: materializeForFolder(items[i].sections ?? [], 'Pages').value,
+      };
       const req = new sql.Request(tx);
       req.input('Id', sql.NVarChar(64), item.id);
       req.input('Slug', sql.NVarChar(200), item.slug);
@@ -1068,32 +1070,14 @@ export async function replacePages(items: PagePayload[]): Promise<PagePayload[]>
 
 export async function fetchHomeSections(): Promise<Record<string, unknown> | null> {
   await ensureCmsSchema();
-  const pool = await getPool();
-  const result = await pool
-    .request()
-    .input('Id', sql.NVarChar(32), SINGLETON_ID)
-    .query(`SELECT PayloadJson FROM dbo.WebsiteHomeSections WHERE Id = @Id`);
-  const row = result.recordset[0] as { PayloadJson?: string } | undefined;
-  if (!row?.PayloadJson) return null;
-  return parseJson(row.PayloadJson, null);
+  return fetchAndMaterializeSingleton('WebsiteHomeSections');
 }
 
 export async function replaceHomeSections(
   payload: Record<string, unknown>
 ): Promise<Record<string, unknown>> {
   await ensureCmsSchema();
-  const pool = await getPool();
-  await pool
-    .request()
-    .input('Id', sql.NVarChar(32), SINGLETON_ID)
-    .input('PayloadJson', sql.NVarChar(sql.MAX), JSON.stringify(payload))
-    .query(`
-      MERGE dbo.WebsiteHomeSections AS t
-      USING (SELECT @Id AS Id) AS s ON t.Id = s.Id
-      WHEN MATCHED THEN UPDATE SET PayloadJson = @PayloadJson, UpdatedAt = SYSUTCDATETIME()
-      WHEN NOT MATCHED THEN INSERT (Id, PayloadJson, UpdatedAt) VALUES (@Id, @PayloadJson, SYSUTCDATETIME());
-    `);
-  return (await fetchHomeSections()) ?? payload;
+  return replaceAndMaterializeSingleton('WebsiteHomeSections', payload);
 }
 
 /* ---------- Alumni ---------- */
@@ -1118,35 +1102,61 @@ export type AlumniPayload = {
 
 export async function fetchAlumni(): Promise<AlumniPayload[]> {
   await ensureCmsSchema();
+  ensureUploadSubfolder('Alumni');
   const pool = await getPool();
   const result = await pool.request().query(`
     SELECT * FROM dbo.WebsiteAlumni ORDER BY SortOrder ASC, BatchYear DESC, FullName ASC
   `);
-  return result.recordset.map((row: Record<string, unknown>) => ({
-    id: String(row.Id),
-    fullName: String(row.FullName),
-    batchYear: String(row.BatchYear),
-    classPassed: String(row.ClassPassed),
-    fatherName: row.FatherName ? String(row.FatherName) : undefined,
-    currentRole: String(row.CurrentRole),
-    organization: row.Organization ? String(row.Organization) : undefined,
-    location: row.Location ? String(row.Location) : undefined,
-    email: String(row.Email),
-    phone: row.Phone ? String(row.Phone) : undefined,
-    linkedIn: row.LinkedIn ? String(row.LinkedIn) : undefined,
-    photoUrl: row.PhotoUrl ? String(row.PhotoUrl) : undefined,
-    bio: row.Bio ? String(row.Bio) : undefined,
-    status: (String(row.Status) as AlumniPayload['status']) || 'pending',
-    createdAt: String(row.CreatedAt),
-  }));
+  const items = result.recordset.map((row: Record<string, unknown>) => {
+    const photoRaw = row.PhotoUrl ? String(row.PhotoUrl) : '';
+    const photo = photoRaw
+      ? materializeForFolder(photoRaw, 'Alumni')
+      : { value: '', changed: false };
+    return {
+      id: String(row.Id),
+      fullName: String(row.FullName),
+      batchYear: String(row.BatchYear),
+      classPassed: String(row.ClassPassed),
+      fatherName: row.FatherName ? String(row.FatherName) : undefined,
+      currentRole: String(row.CurrentRole),
+      organization: row.Organization ? String(row.Organization) : undefined,
+      location: row.Location ? String(row.Location) : undefined,
+      email: String(row.Email),
+      phone: row.Phone ? String(row.Phone) : undefined,
+      linkedIn: row.LinkedIn ? String(row.LinkedIn) : undefined,
+      photoUrl: photo.value || undefined,
+      bio: row.Bio ? String(row.Bio) : undefined,
+      status: (String(row.Status) as AlumniPayload['status']) || 'pending',
+      createdAt: String(row.CreatedAt),
+      _changed: photo.changed || (!!photoRaw && photo.value !== photoRaw),
+    };
+  });
+  for (const item of items) {
+    if (!item._changed) continue;
+    const req = pool.request();
+    req.input('Id', sql.NVarChar(64), item.id);
+    req.input('PhotoUrl', sql.NVarChar(sql.MAX), item.photoUrl ?? null);
+    await req.query(`
+      UPDATE dbo.WebsiteAlumni
+      SET PhotoUrl = @PhotoUrl, UpdatedAt = SYSUTCDATETIME()
+      WHERE Id = @Id
+    `);
+  }
+  return items.map(({ _changed: _, ...item }) => item);
 }
 
 export async function replaceAlumni(items: AlumniPayload[]): Promise<AlumniPayload[]> {
   await ensureCmsSchema();
+  ensureUploadSubfolder('Alumni');
   await withTransaction(async (tx) => {
     await new sql.Request(tx).query('DELETE FROM dbo.WebsiteAlumni');
     for (let i = 0; i < items.length; i += 1) {
-      const item = items[i];
+      const item = {
+        ...items[i],
+        photoUrl: items[i].photoUrl
+          ? materializeForFolder(items[i].photoUrl, 'Alumni').value
+          : items[i].photoUrl,
+      };
       const req = new sql.Request(tx);
       req.input('Id', sql.NVarChar(64), item.id);
       req.input('FullName', sql.NVarChar(200), item.fullName);
@@ -1179,9 +1189,13 @@ export async function replaceAlumni(items: AlumniPayload[]): Promise<AlumniPaylo
 
 export async function appendAlumni(item: AlumniPayload): Promise<AlumniPayload> {
   await ensureCmsSchema();
+  ensureUploadSubfolder('Alumni');
   const pool = await getPool();
   const countResult = await pool.request().query(`SELECT COUNT(*) AS Cnt FROM dbo.WebsiteAlumni`);
   const sortOrder = Number(countResult.recordset[0]?.Cnt ?? 0);
+  const photoUrl = item.photoUrl
+    ? materializeForFolder(item.photoUrl, 'Alumni').value
+    : item.photoUrl;
   const req = pool.request();
   req.input('Id', sql.NVarChar(64), item.id);
   req.input('FullName', sql.NVarChar(200), item.fullName);
@@ -1194,7 +1208,7 @@ export async function appendAlumni(item: AlumniPayload): Promise<AlumniPayload> 
   req.input('Email', sql.NVarChar(200), item.email);
   req.input('Phone', sql.NVarChar(50), item.phone ?? null);
   req.input('LinkedIn', sql.NVarChar(500), item.linkedIn ?? null);
-  req.input('PhotoUrl', sql.NVarChar(sql.MAX), item.photoUrl ?? null);
+  req.input('PhotoUrl', sql.NVarChar(sql.MAX), photoUrl ?? null);
   req.input('Bio', sql.NVarChar(sql.MAX), item.bio ?? null);
   req.input('Status', sql.NVarChar(20), item.status);
   req.input('CreatedAt', sql.NVarChar(40), item.createdAt);
@@ -1207,7 +1221,7 @@ export async function appendAlumni(item: AlumniPayload): Promise<AlumniPayload> 
       (@Id, @FullName, @BatchYear, @ClassPassed, @FatherName, @CurrentRole, @Organization, @Location, @Email, @Phone,
        @LinkedIn, @PhotoUrl, @Bio, @Status, @CreatedAt, @SortOrder, SYSUTCDATETIME())
   `);
-  return item;
+  return { ...item, photoUrl };
 }
 
 export type CmsBundle = {
