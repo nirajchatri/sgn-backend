@@ -93,15 +93,16 @@ function buildConfig(): sql.config {
     user,
     password,
     port: Number(process.env.MSSQL_PORT || 1433),
-    connectionTimeout: Number(process.env.MSSQL_CONNECTION_TIMEOUT_MS || 15000),
-    requestTimeout: Number(process.env.MSSQL_REQUEST_TIMEOUT_MS || 30000),
+    connectionTimeout: Number(process.env.MSSQL_CONNECTION_TIMEOUT_MS || 20000),
+    // Blog/cover images stored as large NVARCHAR(MAX) need a longer request window.
+    requestTimeout: Number(process.env.MSSQL_REQUEST_TIMEOUT_MS || 120000),
     options: {
       encrypt: process.env.MSSQL_ENCRYPT !== 'false',
       trustServerCertificate: process.env.MSSQL_TRUST_SERVER_CERTIFICATE !== 'false',
       enableArithAbort: true,
     },
     pool: {
-      max: 10,
+      max: Number(process.env.MSSQL_POOL_MAX || 20),
       min: 0,
       idleTimeoutMillis: 30000,
     },

@@ -64,11 +64,46 @@ export function ensureUploadsDir(): void {
   }
 }
 
+/** Allowed upload subfolders under UPLOADS_DIR (website-relative /uploads/…). */
+export const UPLOAD_SUBFOLDERS = ['images/Blog'] as const;
+export type UploadSubfolder = (typeof UPLOAD_SUBFOLDERS)[number];
+
+export function normalizeUploadSubfolder(folder?: string | null): UploadSubfolder | '' {
+  const raw = (folder || '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (!raw) return '';
+  if ((UPLOAD_SUBFOLDERS as readonly string[]).includes(raw)) {
+    return raw as UploadSubfolder;
+  }
+  throw new Error(`Unsupported upload folder "${raw}". Use: ${UPLOAD_SUBFOLDERS.join(', ')}`);
+}
+
+export function ensureUploadSubfolder(folder?: string | null): string {
+  ensureUploadsDir();
+  const sub = normalizeUploadSubfolder(folder);
+  const dir = sub ? path.join(getUploadsDir(), ...sub.split('/')) : getUploadsDir();
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  return dir;
+}
+
 export function listUploadedFiles(): string[] {
   ensureUploadsDir();
-  return fs
-    .readdirSync(getUploadsDir())
-    .filter((name) => /\.(jpe?g|png|webp|gif|pdf)$/i.test(name));
+  const root = getUploadsDir();
+  const out: string[] = [];
+  const walk = (dir: string, prefix = '') => {
+    for (const name of fs.readdirSync(dir)) {
+      const full = path.join(dir, name);
+      const rel = prefix ? `${prefix}/${name}` : name;
+      if (fs.statSync(full).isDirectory()) {
+        walk(full, rel);
+      } else if (/\.(jpe?g|png|webp|gif|pdf)$/i.test(name)) {
+        out.push(rel);
+      }
+    }
+  };
+  walk(root);
+  return out;
 }
 
 function sanitizeUploadBasename(name: string | undefined | null): string {
@@ -126,7 +161,10 @@ export function saveDataUrlPdf(dataUrl: string, originalName?: string | null): {
   return savePdfBuffer(buffer, originalName);
 }
 
-export function saveDataUrlImage(dataUrl: string): { url: string; filename: string } {
+export function saveDataUrlImage(
+  dataUrl: string,
+  folder?: string | null
+): { url: string; filename: string } {
   const match = DATA_URL_RE.exec(dataUrl.trim());
   if (!match) {
     throw new Error('Invalid image data. Upload a JPG, PNG, WebP, or GIF.');
@@ -140,11 +178,13 @@ export function saveDataUrlImage(dataUrl: string): { url: string; filename: stri
   if (buffer.length > 8 * 1024 * 1024) {
     throw new Error('Image is too large after processing (max 8 MB).');
   }
-  ensureUploadsDir();
+  const sub = normalizeUploadSubfolder(folder);
+  const dir = ensureUploadSubfolder(sub || null);
   const filename = `img-${Date.now()}-${Math.random().toString(36).slice(2, 8)}${ext}`;
-  fs.writeFileSync(path.join(getUploadsDir(), filename), buffer);
+  fs.writeFileSync(path.join(dir, filename), buffer);
   // Always website-relative — IIS serves /uploads from the site folder
-  return { url: `/uploads/${filename}`, filename };
+  const url = sub ? `/uploads/${sub}/${filename}` : `/uploads/${filename}`;
+  return { url, filename: sub ? `${sub}/${filename}` : filename };
 }
 
 function normalizeUploadPublicUrl(url: string, publicBase: string): string {

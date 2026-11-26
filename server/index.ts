@@ -53,6 +53,7 @@ import {
 } from './cmsStore.js';
 import { getMssqlDiagnostics, loadEnv, pingDatabase } from './db.js';
 import {
+  ensureUploadSubfolder,
   ensureUploadsDir,
   listUploadedFiles,
   resolveUploadsDir,
@@ -82,6 +83,7 @@ const cmsApiKey =
 
 const uploadsDir = resolveUploadsDir();
 ensureUploadsDir();
+ensureUploadSubfolder('images/Blog');
 console.log(`Uploads directory: ${uploadsDir} (${listUploadedFiles().length} files)`);
 
 /** Public URL prefix for uploaded files ('' = site root, '/neu' = legacy). */
@@ -402,6 +404,7 @@ app.post('/api/uploads', requireCmsAuth, async (req, res) => {
     const dataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl : '';
     const filenameHint =
       typeof req.body?.filename === 'string' ? req.body.filename : undefined;
+    const folder = typeof req.body?.folder === 'string' ? req.body.folder : undefined;
     if (dataUrl.startsWith('data:application/pdf')) {
       const saved = saveDataUrlPdf(dataUrl, filenameHint);
       res.status(201).json({ url: saved.url, filename: saved.filename, kind: 'pdf' });
@@ -413,7 +416,7 @@ app.post('/api/uploads', requireCmsAuth, async (req, res) => {
       });
       return;
     }
-    const saved = saveDataUrlImage(dataUrl);
+    const saved = saveDataUrlImage(dataUrl, folder);
     // Always return root-relative /uploads/… (never /neu/uploads) — public site is at app.* root
     res.status(201).json({
       url: saved.url,

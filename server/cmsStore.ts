@@ -1,8 +1,46 @@
 import sql from 'mssql';
 import { getPool } from './db.js';
+import { ensureUploadSubfolder, saveDataUrlImage } from './uploads.js';
+
+const BLOG_IMAGE_FOLDER = 'images/Blog';
+
+type BlogImageFields = { coverImage?: string; authorAvatar?: string };
+
+/** Move inline base64 images out of MSSQL onto disk under /uploads/images/Blog. */
+function materializeBlogImageField(value: string): string {
+  const raw = (value || '').trim();
+  if (!raw.startsWith('data:image/')) return raw;
+  try {
+    return saveDataUrlImage(raw, BLOG_IMAGE_FOLDER).url;
+  } catch (err) {
+    console.error('Failed to materialize blog image to disk:', err);
+    return raw;
+  }
+}
+
+function materializeBlogPostImages<T extends BlogImageFields>(item: T): T {
+  return {
+    ...item,
+    coverImage: materializeBlogImageField(item.coverImage || ''),
+    authorAvatar: materializeBlogImageField(item.authorAvatar || ''),
+  };
+}
+
+/** Run schema bootstrap once per process — parallel /api/cms loads were exhausting the pool. */
+let schemaReady: Promise<void> | null = null;
 
 /** Ensure every CMS table exists. Safe to call on each request. */
 export async function ensureCmsSchema(): Promise<void> {
+  if (!schemaReady) {
+    schemaReady = ensureCmsSchemaOnce().catch((err) => {
+      schemaReady = null;
+      throw err;
+    });
+  }
+  await schemaReady;
+}
+
+async function ensureCmsSchemaOnce(): Promise<void> {
   const pool = await getPool();
   await pool.request().query(`
     IF OBJECT_ID(N'dbo.WebsiteMenuItems', N'U') IS NULL
@@ -544,34 +582,61 @@ export type BlogPostPayload = {
 
 export async function fetchBlogPosts(): Promise<BlogPostPayload[]> {
   await ensureCmsSchema();
+  ensureUploadSubfolder(BLOG_IMAGE_FOLDER);
   const pool = await getPool();
   const result = await pool.request().query(`
     SELECT * FROM dbo.WebsiteBlogPosts ORDER BY SortOrder ASC
   `);
-  return result.recordset.map((row: Record<string, unknown>, index: number) => ({
-    id: String(row.Id),
-    title: String(row.Title),
-    slug: String(row.Slug),
-    category: String(row.Category),
-    author: String(row.Author),
-    authorRole: String(row.AuthorRole),
-    authorAvatar: String(row.AuthorAvatar),
-    date: String(row.PostDate),
-    readTime: String(row.ReadTime),
-    coverImage: String(row.CoverImage),
-    summary: String(row.Summary),
-    content: parseJson<string[]>(String(row.ContentJson), []),
-    tags: parseJson<string[]>(String(row.TagsJson), []),
-    sortOrder: Number.isFinite(Number(row.SortOrder)) ? Number(row.SortOrder) : index,
-  }));
+  const posts = result.recordset.map((row: Record<string, unknown>, index: number) =>
+    materializeBlogPostImages({
+      id: String(row.Id),
+      title: String(row.Title),
+      slug: String(row.Slug),
+      category: String(row.Category),
+      author: String(row.Author),
+      authorRole: String(row.AuthorRole),
+      authorAvatar: String(row.AuthorAvatar ?? ''),
+      date: String(row.PostDate),
+      readTime: String(row.ReadTime),
+      coverImage: String(row.CoverImage ?? ''),
+      summary: String(row.Summary),
+      content: parseJson<string[]>(String(row.ContentJson), []),
+      tags: parseJson<string[]>(String(row.TagsJson), []),
+      sortOrder: Number.isFinite(Number(row.SortOrder)) ? Number(row.SortOrder) : index,
+    })
+  );
+
+  // Persist migrated file paths back to MSSQL so base64 is not kept in the DB.
+  for (let i = 0; i < posts.length; i += 1) {
+    const row = result.recordset[i] as Record<string, unknown>;
+    const post = posts[i];
+    const coverChanged = String(row.CoverImage ?? '') !== post.coverImage;
+    const avatarChanged = String(row.AuthorAvatar ?? '') !== post.authorAvatar;
+    if (!coverChanged && !avatarChanged) continue;
+    const req = pool.request();
+    req.input('Id', sql.NVarChar(64), post.id);
+    req.input('CoverImage', sql.NVarChar(sql.MAX), post.coverImage);
+    req.input('AuthorAvatar', sql.NVarChar(sql.MAX), post.authorAvatar);
+    await req.query(`
+      UPDATE dbo.WebsiteBlogPosts
+      SET CoverImage = @CoverImage,
+          AuthorAvatar = @AuthorAvatar,
+          UpdatedAt = SYSUTCDATETIME()
+      WHERE Id = @Id
+    `);
+  }
+
+  return posts;
 }
 
 export async function replaceBlogPosts(items: BlogPostPayload[]): Promise<BlogPostPayload[]> {
   await ensureCmsSchema();
+  ensureUploadSubfolder(BLOG_IMAGE_FOLDER);
+  const materialized = items.map((item) => materializeBlogPostImages(item));
   await withTransaction(async (tx) => {
     await new sql.Request(tx).query('DELETE FROM dbo.WebsiteBlogPosts');
-    for (let i = 0; i < items.length; i += 1) {
-      const item = items[i];
+    for (let i = 0; i < materialized.length; i += 1) {
+      const item = materialized[i];
       const sortOrder =
         typeof item.sortOrder === 'number' && Number.isFinite(item.sortOrder)
           ? Math.trunc(item.sortOrder)
@@ -601,7 +666,26 @@ export async function replaceBlogPosts(items: BlogPostPayload[]): Promise<BlogPo
       `);
     }
   });
-  return fetchBlogPosts();
+  // Avoid echoing image payloads back to the browser (causes blank/reload on save).
+  return materialized.map((item, i) => ({
+    id: item.id,
+    title: item.title,
+    slug: item.slug,
+    category: item.category,
+    author: item.author,
+    authorRole: item.authorRole,
+    authorAvatar: item.authorAvatar.startsWith('data:') ? '' : item.authorAvatar,
+    date: item.date,
+    readTime: item.readTime,
+    coverImage: item.coverImage.startsWith('data:') ? '' : item.coverImage,
+    summary: '',
+    content: [],
+    tags: [],
+    sortOrder:
+      typeof item.sortOrder === 'number' && Number.isFinite(item.sortOrder)
+        ? Math.trunc(item.sortOrder)
+        : i,
+  }));
 }
 
 /* ---------- Singletons + pages ---------- */
@@ -1145,19 +1229,24 @@ export type CmsBundle = {
 };
 
 export async function fetchCmsBundle(): Promise<CmsBundle> {
+  // Schema once, then load in batches so the pool is not flooded (19 parallel queries).
   await ensureCmsSchema();
+  const [menuItems, notices, heroSlides, announcements, blogPosts] = await Promise.all([
+    fetchMenuItems(),
+    fetchNotices(),
+    fetchHeroSlides(),
+    fetchAnnouncements(),
+    fetchBlogPosts(),
+  ]);
+  const [schoolInfo, admissions, contact, about, gallery, virtualTour] = await Promise.all([
+    fetchSchoolInfo(),
+    fetchAdmissions(),
+    fetchContact(),
+    fetchAbout(),
+    fetchGallery(),
+    fetchVirtualTour(),
+  ]);
   const [
-    menuItems,
-    notices,
-    heroSlides,
-    announcements,
-    blogPosts,
-    schoolInfo,
-    admissions,
-    contact,
-    about,
-    gallery,
-    virtualTour,
     holidays,
     schoolInformation,
     schoolMagazine,
@@ -1167,17 +1256,6 @@ export async function fetchCmsBundle(): Promise<CmsBundle> {
     homeSections,
     alumni,
   ] = await Promise.all([
-    fetchMenuItems(),
-    fetchNotices(),
-    fetchHeroSlides(),
-    fetchAnnouncements(),
-    fetchBlogPosts(),
-    fetchSchoolInfo(),
-    fetchAdmissions(),
-    fetchContact(),
-    fetchAbout(),
-    fetchGallery(),
-    fetchVirtualTour(),
     fetchHolidays(),
     fetchSchoolInformation(),
     fetchSchoolMagazine(),
