@@ -69,8 +69,10 @@ export const UPLOAD_SUBFOLDERS = ['Blog'] as const;
 export type UploadSubfolder = (typeof UPLOAD_SUBFOLDERS)[number];
 
 export function normalizeUploadSubfolder(folder?: string | null): UploadSubfolder | '' {
-  const raw = (folder || '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  let raw = (folder || '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
   if (!raw) return '';
+  // Legacy clients still send images/Blog — store under uploads/Blog only.
+  if (raw === 'images/Blog') raw = 'Blog';
   if ((UPLOAD_SUBFOLDERS as readonly string[]).includes(raw)) {
     return raw as UploadSubfolder;
   }
