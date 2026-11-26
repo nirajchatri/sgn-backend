@@ -2,13 +2,17 @@ import sql from 'mssql';
 import { getPool } from './db.js';
 import { ensureUploadSubfolder, saveDataUrlImage } from './uploads.js';
 
-const BLOG_IMAGE_FOLDER = 'images/Blog';
+const BLOG_IMAGE_FOLDER = 'Blog';
 
 type BlogImageFields = { coverImage?: string; authorAvatar?: string };
 
-/** Move inline base64 images out of MSSQL onto disk under /uploads/images/Blog. */
+/** Move inline base64 images out of MSSQL onto disk under /uploads/Blog. */
 function materializeBlogImageField(value: string): string {
-  const raw = (value || '').trim();
+  let raw = (value || '').trim();
+  // Legacy path from earlier images/Blog layout
+  if (raw.startsWith('/uploads/images/Blog/')) {
+    raw = raw.replace('/uploads/images/Blog/', '/uploads/Blog/');
+  }
   if (!raw.startsWith('data:image/')) return raw;
   try {
     return saveDataUrlImage(raw, BLOG_IMAGE_FOLDER).url;

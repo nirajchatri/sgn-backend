@@ -65,7 +65,7 @@ export function ensureUploadsDir(): void {
 }
 
 /** Allowed upload subfolders under UPLOADS_DIR (website-relative /uploads/…). */
-export const UPLOAD_SUBFOLDERS = ['images/Blog'] as const;
+export const UPLOAD_SUBFOLDERS = ['Blog'] as const;
 export type UploadSubfolder = (typeof UPLOAD_SUBFOLDERS)[number];
 
 export function normalizeUploadSubfolder(folder?: string | null): UploadSubfolder | '' {
