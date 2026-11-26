@@ -539,6 +539,7 @@ export type BlogPostPayload = {
   summary: string;
   content: string[];
   tags: string[];
+  sortOrder?: number;
 };
 
 export async function fetchBlogPosts(): Promise<BlogPostPayload[]> {
@@ -547,7 +548,7 @@ export async function fetchBlogPosts(): Promise<BlogPostPayload[]> {
   const result = await pool.request().query(`
     SELECT * FROM dbo.WebsiteBlogPosts ORDER BY SortOrder ASC
   `);
-  return result.recordset.map((row: Record<string, unknown>) => ({
+  return result.recordset.map((row: Record<string, unknown>, index: number) => ({
     id: String(row.Id),
     title: String(row.Title),
     slug: String(row.Slug),
@@ -561,6 +562,7 @@ export async function fetchBlogPosts(): Promise<BlogPostPayload[]> {
     summary: String(row.Summary),
     content: parseJson<string[]>(String(row.ContentJson), []),
     tags: parseJson<string[]>(String(row.TagsJson), []),
+    sortOrder: Number.isFinite(Number(row.SortOrder)) ? Number(row.SortOrder) : index,
   }));
 }
 
@@ -570,6 +572,10 @@ export async function replaceBlogPosts(items: BlogPostPayload[]): Promise<BlogPo
     await new sql.Request(tx).query('DELETE FROM dbo.WebsiteBlogPosts');
     for (let i = 0; i < items.length; i += 1) {
       const item = items[i];
+      const sortOrder =
+        typeof item.sortOrder === 'number' && Number.isFinite(item.sortOrder)
+          ? Math.trunc(item.sortOrder)
+          : i;
       const req = new sql.Request(tx);
       req.input('Id', sql.NVarChar(64), item.id);
       req.input('Title', sql.NVarChar(500), item.title);
@@ -584,7 +590,7 @@ export async function replaceBlogPosts(items: BlogPostPayload[]): Promise<BlogPo
       req.input('Summary', sql.NVarChar(sql.MAX), item.summary);
       req.input('ContentJson', sql.NVarChar(sql.MAX), JSON.stringify(item.content ?? []));
       req.input('TagsJson', sql.NVarChar(sql.MAX), JSON.stringify(item.tags ?? []));
-      req.input('SortOrder', sql.Int, i);
+      req.input('SortOrder', sql.Int, sortOrder);
       await req.query(`
         INSERT INTO dbo.WebsiteBlogPosts
           (Id, Title, Slug, Category, Author, AuthorRole, AuthorAvatar, PostDate, ReadTime,
