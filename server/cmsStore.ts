@@ -300,6 +300,15 @@ async function ensureCmsSchemaOnce(): Promise<void> {
       );
     END;
 
+    IF OBJECT_ID(N'dbo.WebsiteFooter', N'U') IS NULL
+    BEGIN
+      CREATE TABLE dbo.WebsiteFooter (
+        Id NVARCHAR(32) NOT NULL CONSTRAINT PK_WebsiteFooter PRIMARY KEY,
+        PayloadJson NVARCHAR(MAX) NOT NULL,
+        UpdatedAt DATETIME2 NOT NULL CONSTRAINT DF_WebsiteFooter_UpdatedAt DEFAULT (SYSUTCDATETIME())
+      );
+    END;
+
     IF OBJECT_ID(N'dbo.WebsitePages', N'U') IS NULL
     BEGIN
       CREATE TABLE dbo.WebsitePages (
@@ -996,6 +1005,36 @@ export async function replaceHolidayHomework(
   return (await fetchHolidayHomework()) ?? payload;
 }
 
+export async function fetchFooter(): Promise<Record<string, unknown> | null> {
+  await ensureCmsSchema();
+  const pool = await getPool();
+  const result = await pool
+    .request()
+    .input('Id', sql.NVarChar(32), SINGLETON_ID)
+    .query(`SELECT PayloadJson FROM dbo.WebsiteFooter WHERE Id = @Id`);
+  const row = result.recordset[0] as { PayloadJson?: string } | undefined;
+  if (!row?.PayloadJson) return null;
+  return parseJson(row.PayloadJson, null);
+}
+
+export async function replaceFooter(
+  payload: Record<string, unknown>
+): Promise<Record<string, unknown>> {
+  await ensureCmsSchema();
+  const pool = await getPool();
+  await pool
+    .request()
+    .input('Id', sql.NVarChar(32), SINGLETON_ID)
+    .input('PayloadJson', sql.NVarChar(sql.MAX), JSON.stringify(payload))
+    .query(`
+      MERGE dbo.WebsiteFooter AS t
+      USING (SELECT @Id AS Id) AS s ON t.Id = s.Id
+      WHEN MATCHED THEN UPDATE SET PayloadJson = @PayloadJson, UpdatedAt = SYSUTCDATETIME()
+      WHEN NOT MATCHED THEN INSERT (Id, PayloadJson, UpdatedAt) VALUES (@Id, @PayloadJson, SYSUTCDATETIME());
+    `);
+  return (await fetchFooter()) ?? payload;
+}
+
 export type PagePayload = {
   id: string;
   slug: string;
@@ -1241,6 +1280,7 @@ export type CmsBundle = {
   schoolMagazine: Record<string, unknown> | null;
   schoolNews: Record<string, unknown> | null;
   holidayHomework: Record<string, unknown> | null;
+  footer: Record<string, unknown> | null;
   pages: PagePayload[];
   homeSections: Record<string, unknown> | null;
   alumni: AlumniPayload[];
@@ -1270,6 +1310,7 @@ export async function fetchCmsBundle(): Promise<CmsBundle> {
     schoolMagazine,
     schoolNews,
     holidayHomework,
+    footer,
     pages,
     homeSections,
     alumni,
@@ -1279,6 +1320,7 @@ export async function fetchCmsBundle(): Promise<CmsBundle> {
     fetchSchoolMagazine(),
     fetchSchoolNews(),
     fetchHolidayHomework(),
+    fetchFooter(),
     fetchPages(),
     fetchHomeSections(),
     fetchAlumni(),
@@ -1300,6 +1342,7 @@ export async function fetchCmsBundle(): Promise<CmsBundle> {
     schoolMagazine,
     schoolNews,
     holidayHomework,
+    footer,
     pages,
     homeSections,
     alumni,
@@ -1323,6 +1366,7 @@ export async function replaceCmsBundle(bundle: {
   schoolMagazine?: Record<string, unknown>;
   schoolNews?: Record<string, unknown>;
   holidayHomework?: Record<string, unknown>;
+  footer?: Record<string, unknown>;
   pages: PagePayload[];
   homeSections: Record<string, unknown>;
   alumni: AlumniPayload[];
@@ -1343,6 +1387,7 @@ export async function replaceCmsBundle(bundle: {
   if (bundle.schoolMagazine) await replaceSchoolMagazine(bundle.schoolMagazine);
   if (bundle.schoolNews) await replaceSchoolNews(bundle.schoolNews);
   if (bundle.holidayHomework) await replaceHolidayHomework(bundle.holidayHomework);
+  if (bundle.footer) await replaceFooter(bundle.footer);
   await replacePages(bundle.pages);
   await replaceHomeSections(bundle.homeSections);
   await replaceAlumni(bundle.alumni ?? []);

@@ -12,6 +12,7 @@ import {
   fetchSchoolMagazine,
   fetchSchoolNews,
   fetchHolidayHomework,
+  fetchFooter,
   fetchAnnouncements,
   fetchAlumni,
   fetchBlogPosts,
@@ -33,6 +34,7 @@ import {
   replaceSchoolMagazine,
   replaceSchoolNews,
   replaceHolidayHomework,
+  replaceFooter,
   replaceAnnouncements,
   replaceAlumni,
   replaceBlogPosts,
@@ -187,6 +189,7 @@ app.get('/api/health', async (_req, res) => {
           '/api/school-magazine',
           '/api/school-news',
           '/api/holiday-homework',
+          '/api/footer',
           '/api/cms',
           '/api/uploads',
           '/api/uploads/document',
@@ -208,6 +211,7 @@ app.get('/api/health', async (_req, res) => {
           'WebsiteSchoolMagazine',
           'WebsiteSchoolNews',
           'WebsiteHolidayHomework',
+          'WebsiteFooter',
           'WebsitePages',
           'WebsiteHomeSections',
           'WebsiteAlumni',
@@ -411,6 +415,7 @@ singletonRoute(
   replaceHolidayHomework,
   'holiday homework'
 );
+singletonRoute('/api/footer', fetchFooter, replaceFooter, 'footer');
 singletonRoute('/api/home-sections', fetchHomeSections, replaceHomeSections, 'home sections');
 
 /** Store one CMS image on disk; returns a short /uploads URL (avoids huge JSON payloads). */
@@ -567,7 +572,7 @@ app.listen(port, host, () => {
   const mssql = getMssqlDiagnostics();
   console.log(`SGN API listening on http://${host}:${port}`);
   console.log(
-    'CMS tables: menu, notices, hero-slides, announcements, blog, school-info, admissions, contact, about, gallery, virtual-tour, holidays, school-information, school-magazine, school-news, holiday-homework, pages, home-sections, alumni'
+    'CMS tables: menu, notices, hero-slides, announcements, blog, school-info, admissions, contact, about, gallery, virtual-tour, holidays, school-information, school-magazine, school-news, holiday-homework, footer, pages, home-sections, alumni'
   );
   if (mssql.mode === 'missing') {
     console.warn('MSSQL is not configured — set MSSQL_* in .env next to package.json');

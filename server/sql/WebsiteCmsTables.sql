@@ -211,6 +211,16 @@ BEGIN
 END
 GO
 
+IF OBJECT_ID(N'dbo.WebsiteFooter', N'U') IS NULL
+BEGIN
+  CREATE TABLE dbo.WebsiteFooter (
+    Id NVARCHAR(32) NOT NULL CONSTRAINT PK_WebsiteFooter PRIMARY KEY,
+    PayloadJson NVARCHAR(MAX) NOT NULL,
+    UpdatedAt DATETIME2 NOT NULL CONSTRAINT DF_WebsiteFooter_UpdatedAt DEFAULT (SYSUTCDATETIME())
+  );
+END
+GO
+
 IF OBJECT_ID(N'dbo.WebsitePages', N'U') IS NULL
 BEGIN
   CREATE TABLE dbo.WebsitePages (
