@@ -464,6 +464,7 @@ export type NoticePayload = {
   attachmentName?: string;
   attachmentSize?: string;
   attachmentUrl?: string;
+  sortOrder?: number;
 };
 
 export async function fetchNotices(): Promise<NoticePayload[]> {
@@ -472,7 +473,7 @@ export async function fetchNotices(): Promise<NoticePayload[]> {
   const result = await pool.request().query(`
     SELECT * FROM dbo.WebsiteNotices ORDER BY SortOrder ASC
   `);
-  return result.recordset.map((row: Record<string, unknown>) => ({
+  return result.recordset.map((row: Record<string, unknown>, index: number) => ({
     id: String(row.Id),
     refNo: String(row.RefNo),
     title: String(row.Title),
@@ -487,6 +488,7 @@ export async function fetchNotices(): Promise<NoticePayload[]> {
     attachmentName: row.AttachmentName ? String(row.AttachmentName) : undefined,
     attachmentSize: row.AttachmentSize ? String(row.AttachmentSize) : undefined,
     attachmentUrl: row.AttachmentUrl ? String(row.AttachmentUrl) : undefined,
+    sortOrder: Number.isFinite(Number(row.SortOrder)) ? Number(row.SortOrder) : index,
   }));
 }
 
@@ -496,6 +498,10 @@ export async function replaceNotices(items: NoticePayload[]): Promise<NoticePayl
     await new sql.Request(tx).query('DELETE FROM dbo.WebsiteNotices');
     for (let i = 0; i < items.length; i += 1) {
       const item = items[i];
+      const sortOrder =
+        typeof item.sortOrder === 'number' && Number.isFinite(item.sortOrder)
+          ? Math.trunc(item.sortOrder)
+          : i;
       const req = new sql.Request(tx);
       req.input('Id', sql.NVarChar(64), item.id);
       req.input('RefNo', sql.NVarChar(100), item.refNo);
@@ -511,7 +517,7 @@ export async function replaceNotices(items: NoticePayload[]): Promise<NoticePayl
       req.input('AttachmentName', sql.NVarChar(300), item.attachmentName ?? null);
       req.input('AttachmentSize', sql.NVarChar(50), item.attachmentSize ?? null);
       req.input('AttachmentUrl', sql.NVarChar(sql.MAX), item.attachmentUrl ?? null);
-      req.input('SortOrder', sql.Int, i);
+      req.input('SortOrder', sql.Int, sortOrder);
       await req.query(`
         INSERT INTO dbo.WebsiteNotices
           (Id, RefNo, Title, Category, NoticeDate, IsImportant, TargetAudience, Summary, FullContent,
