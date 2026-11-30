@@ -36,6 +36,7 @@ const SINGLETON_TABLES = {
   WebsiteVirtualTour: 'VirtualTour',
   WebsiteSchoolNews: 'SchoolNews',
   WebsiteSchoolMagazine: 'SchoolMagazine',
+  WebsiteAdmissions: 'Pages',
 } as const;
 
 type ImageSingletonTable = keyof typeof SINGLETON_TABLES;
@@ -811,30 +812,14 @@ export async function replaceSchoolInfo(payload: Record<string, unknown>): Promi
 
 export async function fetchAdmissions(): Promise<Record<string, unknown> | null> {
   await ensureCmsSchema();
-  const pool = await getPool();
-  const result = await pool
-    .request()
-    .input('Id', sql.NVarChar(32), SINGLETON_ID)
-    .query(`SELECT PayloadJson FROM dbo.WebsiteAdmissions WHERE Id = @Id`);
-  const row = result.recordset[0] as { PayloadJson?: string } | undefined;
-  if (!row?.PayloadJson) return null;
-  return parseJson(row.PayloadJson, null);
+  return fetchAndMaterializeSingleton('WebsiteAdmissions');
 }
 
-export async function replaceAdmissions(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+export async function replaceAdmissions(
+  payload: Record<string, unknown>
+): Promise<Record<string, unknown>> {
   await ensureCmsSchema();
-  const pool = await getPool();
-  await pool
-    .request()
-    .input('Id', sql.NVarChar(32), SINGLETON_ID)
-    .input('PayloadJson', sql.NVarChar(sql.MAX), JSON.stringify(payload))
-    .query(`
-      MERGE dbo.WebsiteAdmissions AS t
-      USING (SELECT @Id AS Id) AS s ON t.Id = s.Id
-      WHEN MATCHED THEN UPDATE SET PayloadJson = @PayloadJson, UpdatedAt = SYSUTCDATETIME()
-      WHEN NOT MATCHED THEN INSERT (Id, PayloadJson, UpdatedAt) VALUES (@Id, @PayloadJson, SYSUTCDATETIME());
-    `);
-  return (await fetchAdmissions()) ?? payload;
+  return replaceAndMaterializeSingleton('WebsiteAdmissions', payload);
 }
 
 export async function fetchContact(): Promise<Record<string, unknown> | null> {
